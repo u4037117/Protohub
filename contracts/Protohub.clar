@@ -16,13 +16,22 @@
 (define-constant ERR-VOTING-ENDED (err u104))
 (define-constant ERR-INSUFFICIENT-STAKE (err u105))
 (define-constant ERR-ALREADY-VOTED (err u106))
+(define-constant ERR-BOUNTY-NOT-FOUND (err u107))
+(define-constant ERR-BOUNTY-EXPIRED (err u108))
+(define-constant ERR-BOUNTY-CLAIMED (err u109))
+(define-constant ERR-INVALID-SUBMISSION (err u110))
+(define-constant ERR-ALREADY-SUBMITTED (err u111))
+(define-constant ERR-SUBMISSION-NOT-FOUND (err u112))
+(define-constant ERR-BOUNTY-ACTIVE (err u113))
 (define-constant MIN-STAKE u1000000)
 (define-constant VOTING-PERIOD u144)
+(define-constant BOUNTY-DURATION u1008)
 
 ;; data vars
 (define-data-var protocol-counter uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var dao-treasury uint u0)
+(define-data-var bounty-counter uint u0)
 
 ;; data maps
 (define-map protocols
@@ -93,6 +102,48 @@
     rating: uint,
     review: (string-ascii 512),
     created-at: uint
+  }
+)
+
+(define-map bounties
+  uint
+  {
+    protocol-id: uint,
+    creator: principal,
+    title: (string-ascii 128),
+    description: (string-ascii 512),
+    reward-amount: uint,
+    bounty-type: (string-ascii 32),
+    status: (string-ascii 16),
+    created-at: uint,
+    expires-at: uint,
+    winner: (optional principal),
+    completion-proof: (optional (string-ascii 256))
+  }
+)
+
+(define-map bounty-submissions
+  { bounty-id: uint, submitter: principal }
+  {
+    submission-url: (string-ascii 256),
+    description: (string-ascii 512),
+    submitted-at: uint,
+    status: (string-ascii 16),
+    reviewed-by: (optional principal),
+    review-notes: (optional (string-ascii 256))
+  }
+)
+
+(define-map bounty-disputes
+  uint
+  {
+    bounty-id: uint,
+    disputer: principal,
+    reason: (string-ascii 512),
+    created-at: uint,
+    resolved: bool,
+    resolver: (optional principal),
+    resolution: (optional (string-ascii 256))
   }
 )
 
@@ -254,6 +305,182 @@
   )
 )
 
+(define-public (create-bounty 
+  (protocol-id uint)
+  (title (string-ascii 128))
+  (description (string-ascii 512))
+  (reward-amount uint)
+  (bounty-type (string-ascii 32))
+)
+  (let (
+    (bounty-id (+ (var-get bounty-counter) u1))
+    (protocol (unwrap! (map-get? protocols protocol-id) ERR-PROTOCOL-NOT-FOUND))
+    (user-stake (default-to u0 (map-get? user-stakes tx-sender)))
+  )
+    (asserts! (>= user-stake MIN-STAKE) ERR-INSUFFICIENT-STAKE)
+    (asserts! (> reward-amount u0) ERR-INVALID-VOTE)
+    (try! (stx-transfer? reward-amount tx-sender (as-contract tx-sender)))
+    (map-set bounties bounty-id {
+      protocol-id: protocol-id,
+      creator: tx-sender,
+      title: title,
+      description: description,
+      reward-amount: reward-amount,
+      bounty-type: bounty-type,
+      status: "active",
+      created-at: stacks-block-height,
+      expires-at: (+ stacks-block-height BOUNTY-DURATION),
+      winner: none,
+      completion-proof: none
+    })
+    (var-set bounty-counter bounty-id)
+    (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u25))
+    (ok bounty-id)
+  )
+)
+
+(define-public (submit-bounty-work 
+  (bounty-id uint)
+  (submission-url (string-ascii 256))
+  (description (string-ascii 512))
+)
+  (let (
+    (bounty (unwrap! (map-get? bounties bounty-id) ERR-BOUNTY-NOT-FOUND))
+    (existing-submission (map-get? bounty-submissions { bounty-id: bounty-id, submitter: tx-sender }))
+  )
+    (asserts! (is-none existing-submission) ERR-ALREADY-SUBMITTED)
+    (asserts! (is-eq (get status bounty) "active") ERR-BOUNTY-CLAIMED)
+    (asserts! (< stacks-block-height (get expires-at bounty)) ERR-BOUNTY-EXPIRED)
+    (map-set bounty-submissions { bounty-id: bounty-id, submitter: tx-sender } {
+      submission-url: submission-url,
+      description: description,
+      submitted-at: stacks-block-height,
+      status: "pending",
+      reviewed-by: none,
+      review-notes: none
+    })
+    (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u20))
+    (ok true)
+  )
+)
+
+(define-public (approve-bounty-submission 
+  (bounty-id uint)
+  (submitter principal)
+  (completion-proof (string-ascii 256))
+)
+  (let (
+    (bounty (unwrap! (map-get? bounties bounty-id) ERR-BOUNTY-NOT-FOUND))
+    (submission (unwrap! (map-get? bounty-submissions { bounty-id: bounty-id, submitter: submitter }) ERR-SUBMISSION-NOT-FOUND))
+  )
+    (asserts! (is-eq tx-sender (get creator bounty)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get status bounty) "active") ERR-BOUNTY-CLAIMED)
+    (asserts! (is-eq (get status submission) "pending") ERR-INVALID-SUBMISSION)
+    (try! (as-contract (stx-transfer? (get reward-amount bounty) tx-sender submitter)))
+    (map-set bounties bounty-id (merge bounty {
+      status: "completed",
+      winner: (some submitter),
+      completion-proof: (some completion-proof)
+    }))
+    (map-set bounty-submissions { bounty-id: bounty-id, submitter: submitter } (merge submission {
+      status: "approved",
+      reviewed-by: (some tx-sender),
+      review-notes: (some "Approved by bounty creator")
+    }))
+    (map-set user-reputation submitter (+ (default-to u0 (map-get? user-reputation submitter)) u100))
+    (ok true)
+  )
+)
+
+(define-public (reject-bounty-submission 
+  (bounty-id uint)
+  (submitter principal)
+  (review-notes (string-ascii 256))
+)
+  (let (
+    (bounty (unwrap! (map-get? bounties bounty-id) ERR-BOUNTY-NOT-FOUND))
+    (submission (unwrap! (map-get? bounty-submissions { bounty-id: bounty-id, submitter: submitter }) ERR-SUBMISSION-NOT-FOUND))
+  )
+    (asserts! (is-eq tx-sender (get creator bounty)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get status submission) "pending") ERR-INVALID-SUBMISSION)
+    (map-set bounty-submissions { bounty-id: bounty-id, submitter: submitter } (merge submission {
+      status: "rejected",
+      reviewed-by: (some tx-sender),
+      review-notes: (some review-notes)
+    }))
+    (ok true)
+  )
+)
+
+(define-public (cancel-bounty (bounty-id uint))
+  (let ((bounty (unwrap! (map-get? bounties bounty-id) ERR-BOUNTY-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get creator bounty)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get status bounty) "active") ERR-BOUNTY-CLAIMED)
+    (try! (as-contract (stx-transfer? (get reward-amount bounty) tx-sender (get creator bounty))))
+    (map-set bounties bounty-id (merge bounty { status: "cancelled" }))
+    (ok true)
+  )
+)
+
+(define-public (claim-expired-bounty (bounty-id uint))
+  (let ((bounty (unwrap! (map-get? bounties bounty-id) ERR-BOUNTY-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get creator bounty)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq (get status bounty) "active") ERR-BOUNTY-CLAIMED)
+    (asserts! (>= stacks-block-height (get expires-at bounty)) ERR-BOUNTY-ACTIVE)
+    (try! (as-contract (stx-transfer? (get reward-amount bounty) tx-sender (get creator bounty))))
+    (map-set bounties bounty-id (merge bounty { status: "expired" }))
+    (ok true)
+  )
+)
+
+(define-public (create-bounty-dispute 
+  (bounty-id uint)
+  (reason (string-ascii 512))
+)
+  (let (
+    (bounty (unwrap! (map-get? bounties bounty-id) ERR-BOUNTY-NOT-FOUND))
+    (dispute-id (+ (var-get bounty-counter) u1000))
+    (user-stake (default-to u0 (map-get? user-stakes tx-sender)))
+  )
+    (asserts! (>= user-stake MIN-STAKE) ERR-INSUFFICIENT-STAKE)
+    (asserts! (is-eq (get status bounty) "completed") ERR-BOUNTY-ACTIVE)
+    (map-set bounty-disputes dispute-id {
+      bounty-id: bounty-id,
+      disputer: tx-sender,
+      reason: reason,
+      created-at: stacks-block-height,
+      resolved: false,
+      resolver: none,
+      resolution: none
+    })
+    (ok dispute-id)
+  )
+)
+
+(define-public (resolve-bounty-dispute 
+  (dispute-id uint)
+  (resolution (string-ascii 256))
+  (favor-submitter bool)
+)
+  (let (
+    (dispute (unwrap! (map-get? bounty-disputes dispute-id) ERR-BOUNTY-NOT-FOUND))
+    (bounty (unwrap! (map-get? bounties (get bounty-id dispute)) ERR-BOUNTY-NOT-FOUND))
+  )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get resolved dispute)) ERR-INVALID-SUBMISSION)
+    (map-set bounty-disputes dispute-id (merge dispute {
+      resolved: true,
+      resolver: (some tx-sender),
+      resolution: (some resolution)
+    }))
+    (if favor-submitter
+      (map-set user-reputation (get disputer dispute) (+ (default-to u0 (map-get? user-reputation (get disputer dispute))) u50))
+      (map-set user-reputation (get creator bounty) (+ (default-to u0 (map-get? user-reputation (get creator bounty))) u50))
+    )
+    (ok true)
+  )
+)
+
 ;; read only functions
 
 (define-read-only (get-protocol (protocol-id uint))
@@ -302,6 +529,37 @@
 
 (define-read-only (get-dao-treasury)
   (var-get dao-treasury)
+)
+
+(define-read-only (get-bounty (bounty-id uint))
+  (map-get? bounties bounty-id)
+)
+
+(define-read-only (get-bounty-submission (bounty-id uint) (submitter principal))
+  (map-get? bounty-submissions { bounty-id: bounty-id, submitter: submitter })
+)
+
+(define-read-only (get-bounty-dispute (dispute-id uint))
+  (map-get? bounty-disputes dispute-id)
+)
+
+(define-read-only (get-bounty-counter)
+  (var-get bounty-counter)
+)
+
+(define-read-only (get-active-bounties-for-protocol (protocol-id uint))
+  (let ((counter (var-get bounty-counter)))
+    (fold check-bounty-for-protocol (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) (list))
+  )
+)
+
+(define-read-only (check-bounty-for-protocol (bounty-id uint) (acc (list 20 uint)))
+  (let ((bounty (map-get? bounties bounty-id)))
+    (if (and (is-some bounty) (is-eq (get status (unwrap-panic bounty)) "active"))
+      (unwrap! (as-max-len? (append acc bounty-id) u20) acc)
+      acc
+    )
+  )
 )
 
 ;; TODO: private functions
