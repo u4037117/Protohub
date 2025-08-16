@@ -23,15 +23,25 @@
 (define-constant ERR-ALREADY-SUBMITTED (err u111))
 (define-constant ERR-SUBMISSION-NOT-FOUND (err u112))
 (define-constant ERR-BOUNTY-ACTIVE (err u113))
+(define-constant ERR-METRICS-NOT-FOUND (err u114))
+(define-constant ERR-INVALID-METRICS (err u115))
+(define-constant ERR-METRICS-EXIST (err u116))
+(define-constant ERR-UNAUTHORIZED-VALIDATOR (err u117))
+(define-constant ERR-ALREADY-VALIDATED (err u118))
+(define-constant ERR-INVALID-PERIOD (err u119))
 (define-constant MIN-STAKE u1000000)
 (define-constant VOTING-PERIOD u144)
 (define-constant BOUNTY-DURATION u1008)
+(define-constant METRICS-VALIDATION-PERIOD u72)
+(define-constant MIN-VALIDATORS u3)
 
 ;; data vars
 (define-data-var protocol-counter uint u0)
 (define-data-var proposal-counter uint u0)
 (define-data-var dao-treasury uint u0)
 (define-data-var bounty-counter uint u0)
+(define-data-var metrics-period-counter uint u0)
+(define-data-var analytics-validator-counter uint u0)
 
 ;; data maps
 (define-map protocols
@@ -144,6 +154,54 @@
     resolved: bool,
     resolver: (optional principal),
     resolution: (optional (string-ascii 256))
+  }
+)
+
+(define-map protocol-analytics
+  { protocol-id: uint, period: uint }
+  {
+    total-value-locked: uint,
+    transaction-volume: uint,
+    active-users: uint,
+    transaction-count: uint,
+    health-score: uint,
+    submitted-by: principal,
+    submitted-at: uint,
+    validation-count: uint,
+    validated: bool,
+    data-source: (string-ascii 128)
+  }
+)
+
+(define-map analytics-validators
+  principal
+  {
+    validator-id: uint,
+    reputation-score: uint,
+    validations-made: uint,
+    accuracy-rating: uint,
+    approved-by: principal,
+    approved-at: uint
+  }
+)
+
+(define-map analytics-validations
+  { protocol-id: uint, period: uint, validator: principal }
+  {
+    validation-score: uint,
+    accuracy-check: bool,
+    notes: (string-ascii 256),
+    validated-at: uint
+  }
+)
+
+(define-map protocol-health-history
+  { protocol-id: uint, period: uint }
+  {
+    calculated-score: uint,
+    rank-position: uint,
+    trend-direction: (string-ascii 16),
+    calculated-at: uint
   }
 )
 
@@ -481,6 +539,206 @@
   )
 )
 
+(define-public (register-analytics-validator (validator principal))
+  (let ((validator-id (+ (var-get analytics-validator-counter) u1)))
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (map-set analytics-validators validator {
+      validator-id: validator-id,
+      reputation-score: u100,
+      validations-made: u0,
+      accuracy-rating: u100,
+      approved-by: tx-sender,
+      approved-at: stacks-block-height
+    })
+    (var-set analytics-validator-counter validator-id)
+    (ok validator-id)
+  )
+)
+
+(define-public (submit-protocol-metrics 
+  (protocol-id uint)
+  (total-value-locked uint)
+  (transaction-volume uint)
+  (active-users uint)
+  (transaction-count uint)
+  (data-source (string-ascii 128))
+)
+  (let (
+    (protocol (unwrap! (map-get? protocols protocol-id) ERR-PROTOCOL-NOT-FOUND))
+    (current-period (+ (var-get metrics-period-counter) u1))
+    (user-stake (default-to u0 (map-get? user-stakes tx-sender)))
+    (existing-metrics (map-get? protocol-analytics { protocol-id: protocol-id, period: current-period }))
+  )
+    (asserts! (>= user-stake MIN-STAKE) ERR-INSUFFICIENT-STAKE)
+    (asserts! (is-none existing-metrics) ERR-METRICS-EXIST)
+    (asserts! (and (> total-value-locked u0) (> transaction-volume u0) (> active-users u0)) ERR-INVALID-METRICS)
+    (let ((calculated-health-score (calculate-health-score total-value-locked transaction-volume active-users transaction-count)))
+      (map-set protocol-analytics { protocol-id: protocol-id, period: current-period } {
+        total-value-locked: total-value-locked,
+        transaction-volume: transaction-volume,
+        active-users: active-users,
+        transaction-count: transaction-count,
+        health-score: calculated-health-score,
+        submitted-by: tx-sender,
+        submitted-at: stacks-block-height,
+        validation-count: u0,
+        validated: false,
+        data-source: data-source
+      })
+      (var-set metrics-period-counter current-period)
+      (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u30))
+      (ok current-period)
+    )
+  )
+)
+
+(define-public (validate-protocol-metrics 
+  (protocol-id uint)
+  (period uint)
+  (validation-score uint)
+  (accuracy-check bool)
+  (notes (string-ascii 256))
+)
+  (let (
+    (metrics (unwrap! (map-get? protocol-analytics { protocol-id: protocol-id, period: period }) ERR-METRICS-NOT-FOUND))
+    (validator (unwrap! (map-get? analytics-validators tx-sender) ERR-UNAUTHORIZED-VALIDATOR))
+    (existing-validation (map-get? analytics-validations { protocol-id: protocol-id, period: period, validator: tx-sender }))
+  )
+    (asserts! (is-none existing-validation) ERR-ALREADY-VALIDATED)
+    (asserts! (< stacks-block-height (+ (get submitted-at metrics) METRICS-VALIDATION-PERIOD)) ERR-INVALID-PERIOD)
+    (asserts! (<= validation-score u100) ERR-INVALID-METRICS)
+    (map-set analytics-validations { protocol-id: protocol-id, period: period, validator: tx-sender } {
+      validation-score: validation-score,
+      accuracy-check: accuracy-check,
+      notes: notes,
+      validated-at: stacks-block-height
+    })
+    (let ((new-validation-count (+ (get validation-count metrics) u1)))
+      (map-set protocol-analytics { protocol-id: protocol-id, period: period } (merge metrics {
+        validation-count: new-validation-count,
+        validated: (>= new-validation-count MIN-VALIDATORS)
+      }))
+      (map-set analytics-validators tx-sender (merge validator {
+        validations-made: (+ (get validations-made validator) u1)
+      }))
+      (if accuracy-check
+        (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u40))
+        (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u20))
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (calculate-protocol-health-score 
+  (protocol-id uint)
+  (period uint)
+)
+  (let (
+    (metrics (unwrap! (map-get? protocol-analytics { protocol-id: protocol-id, period: period }) ERR-METRICS-NOT-FOUND))
+    (previous-period-metrics (map-get? protocol-analytics { protocol-id: protocol-id, period: (- period u1) }))
+  )
+    (asserts! (get validated metrics) ERR-INVALID-METRICS)
+    (let (
+      (health-score (get health-score metrics))
+      (trend-direction (if (is-some previous-period-metrics)
+        (if (> health-score (get health-score (unwrap-panic previous-period-metrics)))
+          "up"
+          (if (< health-score (get health-score (unwrap-panic previous-period-metrics)))
+            "down"
+            "stable"
+          )
+        )
+        "new"
+      ))
+    )
+      (map-set protocol-health-history { protocol-id: protocol-id, period: period } {
+        calculated-score: health-score,
+        rank-position: u0,
+        trend-direction: trend-direction,
+        calculated-at: stacks-block-height
+      })
+      (ok health-score)
+    )
+  )
+)
+
+(define-public (update-protocol-rankings (period uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (let ((protocol-count (var-get protocol-counter)))
+      (fold update-single-protocol-rank (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { period: period, current-rank: u1 })
+      (ok true)
+    )
+  )
+)
+
+(define-public (challenge-metrics-accuracy 
+  (protocol-id uint)
+  (period uint)
+  (challenge-reason (string-ascii 512))
+)
+  (let (
+    (metrics (unwrap! (map-get? protocol-analytics { protocol-id: protocol-id, period: period }) ERR-METRICS-NOT-FOUND))
+    (user-stake (default-to u0 (map-get? user-stakes tx-sender)))
+  )
+    (asserts! (>= user-stake MIN-STAKE) ERR-INSUFFICIENT-STAKE)
+    (asserts! (get validated metrics) ERR-INVALID-METRICS)
+    (map-set protocol-analytics { protocol-id: protocol-id, period: period } (merge metrics {
+      validated: false,
+      validation-count: u0
+    }))
+    (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u15))
+    (ok true)
+  )
+)
+
+(define-private (calculate-health-score 
+  (total-value-locked uint)
+  (transaction-volume uint)
+  (active-users uint)
+  (transaction-count uint)
+)
+  (let (
+    (tvl-weight u40)
+    (volume-weight u30)
+    (users-weight u20)
+    (tx-weight u10)
+    (normalized-tvl (/ total-value-locked u1000000))
+    (normalized-volume (/ transaction-volume u100000))
+    (normalized-users (/ active-users u1000))
+    (normalized-tx (/ transaction-count u10000))
+  )
+    (+ 
+      (* normalized-tvl tvl-weight)
+      (* normalized-volume volume-weight)
+      (* normalized-users users-weight)
+      (* normalized-tx tx-weight)
+    )
+  )
+)
+
+(define-private (update-single-protocol-rank 
+  (protocol-id uint)
+  (acc { period: uint, current-rank: uint })
+)
+  (let (
+    (metrics (map-get? protocol-analytics { protocol-id: protocol-id, period: (get period acc) }))
+    (current-rank (get current-rank acc))
+  )
+    (if (is-some metrics)
+      (begin
+        (map-set protocol-health-history { protocol-id: protocol-id, period: (get period acc) } 
+          (merge (default-to { calculated-score: u0, rank-position: u0, trend-direction: "new", calculated-at: u0 } 
+                 (map-get? protocol-health-history { protocol-id: protocol-id, period: (get period acc) }))
+                 { rank-position: current-rank }))
+        { period: (get period acc), current-rank: (+ current-rank u1) }
+      )
+      acc
+    )
+  )
+)
+
 ;; read only functions
 
 (define-read-only (get-protocol (protocol-id uint))
@@ -562,4 +820,75 @@
   )
 )
 
-;; TODO: private functions
+(define-read-only (get-protocol-analytics (protocol-id uint) (period uint))
+  (map-get? protocol-analytics { protocol-id: protocol-id, period: period })
+)
+
+(define-read-only (get-analytics-validator (validator principal))
+  (map-get? analytics-validators validator)
+)
+
+(define-read-only (get-analytics-validation (protocol-id uint) (period uint) (validator principal))
+  (map-get? analytics-validations { protocol-id: protocol-id, period: period, validator: validator })
+)
+
+(define-read-only (get-protocol-health-history (protocol-id uint) (period uint))
+  (map-get? protocol-health-history { protocol-id: protocol-id, period: period })
+)
+
+(define-read-only (get-metrics-period-counter)
+  (var-get metrics-period-counter)
+)
+
+(define-read-only (get-analytics-validator-counter)
+  (var-get analytics-validator-counter)
+)
+
+(define-read-only (get-protocol-current-health-score (protocol-id uint))
+  (let ((current-period (var-get metrics-period-counter)))
+    (match (map-get? protocol-analytics { protocol-id: protocol-id, period: current-period })
+      analytics (some (get health-score analytics))
+      none
+    )
+  )
+)
+
+(define-read-only (get-top-protocols-by-health (period uint))
+  (let ((protocol-count (var-get protocol-counter)))
+    (fold check-protocol-health (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { period: period, results: (list) })
+  )
+)
+
+(define-read-only (check-protocol-health 
+  (protocol-id uint) 
+  (acc { period: uint, results: (list 10 { protocol-id: uint, health-score: uint }) })
+)
+  (let (
+    (period (get period acc))
+    (results (get results acc))
+    (analytics (map-get? protocol-analytics { protocol-id: protocol-id, period: period }))
+  )
+    (if (and (is-some analytics) (get validated (unwrap-panic analytics)))
+      (match (as-max-len? (append results { protocol-id: protocol-id, health-score: (get health-score (unwrap-panic analytics)) }) u10)
+        new-results { period: period, results: new-results }
+        acc
+      )
+      acc
+    )
+  )
+)
+
+(define-read-only (get-protocol-trend (protocol-id uint) (current-period uint))
+  (let (
+    (current-health (map-get? protocol-health-history { protocol-id: protocol-id, period: current-period }))
+    (previous-health (map-get? protocol-health-history { protocol-id: protocol-id, period: (- current-period u1) }))
+  )
+    (if (and (is-some current-health) (is-some previous-health))
+      (some (get trend-direction (unwrap-panic current-health)))
+      none
+    )
+  )
+)
+
+
+
