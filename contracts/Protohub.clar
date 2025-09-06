@@ -29,11 +29,21 @@
 (define-constant ERR-UNAUTHORIZED-VALIDATOR (err u117))
 (define-constant ERR-ALREADY-VALIDATED (err u118))
 (define-constant ERR-INVALID-PERIOD (err u119))
+(define-constant ERR-COLLECTION-NOT-FOUND (err u120))
+(define-constant ERR-COLLECTION-EXISTS (err u121))
+(define-constant ERR-NOT-COLLECTION-OWNER (err u122))
+(define-constant ERR-NOT-COLLECTION-CONTRIBUTOR (err u123))
+(define-constant ERR-PROTOCOL-NOT-IN-COLLECTION (err u124))
+(define-constant ERR-PROTOCOL-ALREADY-IN-COLLECTION (err u125))
+(define-constant ERR-COLLECTION-FULL (err u126))
+(define-constant ERR-ALREADY-COLLECTION-CONTRIBUTOR (err u127))
 (define-constant MIN-STAKE u1000000)
 (define-constant VOTING-PERIOD u144)
 (define-constant BOUNTY-DURATION u1008)
 (define-constant METRICS-VALIDATION-PERIOD u72)
 (define-constant MIN-VALIDATORS u3)
+(define-constant MAX-COLLECTION-PROTOCOLS u20)
+(define-constant MAX-COLLECTION-CONTRIBUTORS u10)
 
 ;; data vars
 (define-data-var protocol-counter uint u0)
@@ -42,6 +52,10 @@
 (define-data-var bounty-counter uint u0)
 (define-data-var metrics-period-counter uint u0)
 (define-data-var analytics-validator-counter uint u0)
+(define-data-var collection-counter uint u0)
+(define-data-var temp-protocol-id uint u0)
+(define-data-var temp-collection-id uint u0)
+(define-data-var temp-contributor principal tx-sender)
 
 ;; data maps
 (define-map protocols
@@ -203,6 +217,42 @@
     trend-direction: (string-ascii 16),
     calculated-at: uint
   }
+)
+
+;; Protocol Collections maps
+(define-map collections
+  uint
+  {
+    title: (string-ascii 128),
+    description: (string-ascii 512),
+    creator: principal,
+    created-at: uint,
+    is-public: bool,
+    protocol-count: uint,
+    contributor-count: uint,
+    votes-for: uint,
+    votes-against: uint
+  }
+)
+
+(define-map collection-protocols
+  uint
+  (list 20 uint)
+)
+
+(define-map collection-contributors
+  uint
+  (list 10 principal)
+)
+
+(define-map collection-votes
+  { collection-id: uint, voter: principal }
+  { vote: bool, amount: uint }
+)
+
+(define-map user-collections
+  principal
+  (list 25 uint)
 )
 
 ;; public functions
@@ -693,6 +743,176 @@
   )
 )
 
+;; Protocol Collections functions
+(define-public (create-collection 
+  (title (string-ascii 128))
+  (description (string-ascii 512))
+  (is-public bool)
+)
+  (let (
+    (collection-id (+ (var-get collection-counter) u1))
+    (user-stake (default-to u0 (map-get? user-stakes tx-sender)))
+    (current-user-collections (default-to (list) (map-get? user-collections tx-sender)))
+  )
+    (asserts! (>= user-stake MIN-STAKE) ERR-INSUFFICIENT-STAKE)
+    (map-set collections collection-id {
+      title: title,
+      description: description,
+      creator: tx-sender,
+      created-at: stacks-block-height,
+      is-public: is-public,
+      protocol-count: u0,
+      contributor-count: u0,
+      votes-for: u0,
+      votes-against: u0
+    })
+    (map-set collection-protocols collection-id (list))
+    (map-set collection-contributors collection-id (list))
+    (map-set user-collections tx-sender (unwrap! (as-max-len? (append current-user-collections collection-id) u25) ERR-NOT-AUTHORIZED))
+    (var-set collection-counter collection-id)
+    (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u20))
+    (ok collection-id)
+  )
+)
+
+(define-public (add-protocol-to-collection 
+  (collection-id uint)
+  (protocol-id uint)
+)
+  (let (
+    (collection-data (unwrap! (map-get? collections collection-id) ERR-COLLECTION-NOT-FOUND))
+    (protocol (unwrap! (map-get? protocols protocol-id) ERR-PROTOCOL-NOT-FOUND))
+    (current-protocols (default-to (list) (map-get? collection-protocols collection-id)))
+    (contributors (default-to (list) (map-get? collection-contributors collection-id)))
+  )
+    (asserts! (or 
+      (is-eq tx-sender (get creator collection-data))
+      (is-some (index-of contributors tx-sender))
+    ) ERR-NOT-COLLECTION-CONTRIBUTOR)
+    (asserts! (is-none (index-of current-protocols protocol-id)) ERR-PROTOCOL-ALREADY-IN-COLLECTION)
+    (asserts! (< (len current-protocols) MAX-COLLECTION-PROTOCOLS) ERR-COLLECTION-FULL)
+    (let ((new-protocols (unwrap! (as-max-len? (append current-protocols protocol-id) u20) ERR-COLLECTION-FULL)))
+      (map-set collection-protocols collection-id new-protocols)
+      (map-set collections collection-id (merge collection-data {
+        protocol-count: (+ (get protocol-count collection-data) u1)
+      }))
+      (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u10))
+      (ok true)
+    )
+  )
+)
+
+(define-public (remove-protocol-from-collection 
+  (collection-id uint)
+  (protocol-id uint)
+)
+  (let (
+    (collection-data (unwrap! (map-get? collections collection-id) ERR-COLLECTION-NOT-FOUND))
+    (current-protocols (default-to (list) (map-get? collection-protocols collection-id)))
+    (contributors (default-to (list) (map-get? collection-contributors collection-id)))
+  )
+    (asserts! (or 
+      (is-eq tx-sender (get creator collection-data))
+      (is-some (index-of contributors tx-sender))
+    ) ERR-NOT-COLLECTION-CONTRIBUTOR)
+    (asserts! (is-some (index-of current-protocols protocol-id)) ERR-PROTOCOL-NOT-IN-COLLECTION)
+    (let ((new-protocols (filter remove-protocol-helper current-protocols)))
+      (map-set collection-protocols collection-id new-protocols)
+      (map-set collections collection-id (merge collection-data {
+        protocol-count: (- (get protocol-count collection-data) u1)
+      }))
+      (var-set temp-protocol-id protocol-id)
+      (ok true)
+    )
+  )
+)
+
+(define-public (delete-collection (collection-id uint))
+  (let (
+    (collection-data (unwrap! (map-get? collections collection-id) ERR-COLLECTION-NOT-FOUND))
+    (user-collection-list (default-to (list) (map-get? user-collections tx-sender)))
+  )
+    (asserts! (is-eq tx-sender (get creator collection-data)) ERR-NOT-COLLECTION-OWNER)
+    (map-delete collections collection-id)
+    (map-delete collection-protocols collection-id)
+    (map-delete collection-contributors collection-id)
+    (let ((new-user-collections (filter remove-collection-helper user-collection-list)))
+      (map-set user-collections tx-sender new-user-collections)
+      (var-set temp-collection-id collection-id)
+      (ok true)
+    )
+  )
+)
+
+(define-public (add-collection-contributor 
+  (collection-id uint)
+  (contributor principal)
+)
+  (let (
+    (collection-data (unwrap! (map-get? collections collection-id) ERR-COLLECTION-NOT-FOUND))
+    (current-contributors (default-to (list) (map-get? collection-contributors collection-id)))
+    (user-stake (default-to u0 (map-get? user-stakes contributor)))
+  )
+    (asserts! (is-eq tx-sender (get creator collection-data)) ERR-NOT-COLLECTION-OWNER)
+    (asserts! (>= user-stake MIN-STAKE) ERR-INSUFFICIENT-STAKE)
+    (asserts! (is-none (index-of current-contributors contributor)) ERR-ALREADY-COLLECTION-CONTRIBUTOR)
+    (asserts! (< (len current-contributors) MAX-COLLECTION-CONTRIBUTORS) ERR-COLLECTION-FULL)
+    (let ((new-contributors (unwrap! (as-max-len? (append current-contributors contributor) u10) ERR-COLLECTION-FULL)))
+      (map-set collection-contributors collection-id new-contributors)
+      (map-set collections collection-id (merge collection-data {
+        contributor-count: (+ (get contributor-count collection-data) u1)
+      }))
+      (map-set user-reputation contributor (+ (default-to u0 (map-get? user-reputation contributor)) u15))
+      (ok true)
+    )
+  )
+)
+
+(define-public (remove-collection-contributor 
+  (collection-id uint)
+  (contributor principal)
+)
+  (let (
+    (collection-data (unwrap! (map-get? collections collection-id) ERR-COLLECTION-NOT-FOUND))
+    (current-contributors (default-to (list) (map-get? collection-contributors collection-id)))
+  )
+    (asserts! (is-eq tx-sender (get creator collection-data)) ERR-NOT-COLLECTION-OWNER)
+    (asserts! (is-some (index-of current-contributors contributor)) ERR-NOT-COLLECTION-CONTRIBUTOR)
+    (let ((new-contributors (filter remove-contributor-helper current-contributors)))
+      (map-set collection-contributors collection-id new-contributors)
+      (map-set collections collection-id (merge collection-data {
+        contributor-count: (- (get contributor-count collection-data) u1)
+      }))
+      (var-set temp-contributor contributor)
+      (ok true)
+    )
+  )
+)
+
+(define-public (vote-collection 
+  (collection-id uint)
+  (vote bool)
+  (amount uint)
+)
+  (let (
+    (collection-data (unwrap! (map-get? collections collection-id) ERR-COLLECTION-NOT-FOUND))
+    (user-stake (default-to u0 (map-get? user-stakes tx-sender)))
+    (existing-vote (map-get? collection-votes { collection-id: collection-id, voter: tx-sender }))
+  )
+    (asserts! (get is-public collection-data) ERR-NOT-AUTHORIZED)
+    (asserts! (is-none existing-vote) ERR-ALREADY-VOTED)
+    (asserts! (>= user-stake amount) ERR-INSUFFICIENT-STAKE)
+    (asserts! (> amount u0) ERR-INVALID-VOTE)
+    (map-set collection-votes { collection-id: collection-id, voter: tx-sender } { vote: vote, amount: amount })
+    (if vote
+      (map-set collections collection-id (merge collection-data { votes-for: (+ (get votes-for collection-data) amount) }))
+      (map-set collections collection-id (merge collection-data { votes-against: (+ (get votes-against collection-data) amount) }))
+    )
+    (map-set user-reputation tx-sender (+ (default-to u0 (map-get? user-reputation tx-sender)) u5))
+    (ok true)
+  )
+)
+
 (define-private (calculate-health-score 
   (total-value-locked uint)
   (transaction-volume uint)
@@ -737,6 +957,18 @@
       acc
     )
   )
+)
+
+(define-private (remove-protocol-helper (item uint))
+  (not (is-eq item (var-get temp-protocol-id)))
+)
+
+(define-private (remove-collection-helper (item uint))
+  (not (is-eq item (var-get temp-collection-id)))
+)
+
+(define-private (remove-contributor-helper (item principal))
+  (not (is-eq item (var-get temp-contributor)))
 )
 
 ;; read only functions
@@ -890,5 +1122,145 @@
   )
 )
 
+;; Protocol Collections read-only functions
+(define-read-only (get-collection (collection-id uint))
+  (map-get? collections collection-id)
+)
+
+(define-read-only (get-collection-protocols (collection-id uint))
+  (default-to (list) (map-get? collection-protocols collection-id))
+)
+
+(define-read-only (get-collection-contributors (collection-id uint))
+  (default-to (list) (map-get? collection-contributors collection-id))
+)
+
+(define-read-only (get-collection-vote (collection-id uint) (voter principal))
+  (map-get? collection-votes { collection-id: collection-id, voter: voter })
+)
+
+(define-read-only (get-user-collections (user principal))
+  (default-to (list) (map-get? user-collections user))
+)
+
+(define-read-only (get-collection-counter)
+  (var-get collection-counter)
+)
+
+(define-read-only (get-public-collections)
+  (let ((counter (var-get collection-counter)))
+    (fold check-public-collection (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) (list))
+  )
+)
+
+(define-read-only (check-public-collection (collection-id uint) (acc (list 20 uint)))
+  (let ((collection-data (map-get? collections collection-id)))
+    (if (and (is-some collection-data) (get is-public (unwrap-panic collection-data)))
+      (unwrap! (as-max-len? (append acc collection-id) u20) acc)
+      acc
+    )
+  )
+)
+
+(define-read-only (get-popular-collections)
+  (let ((counter (var-get collection-counter)))
+    (fold check-collection-popularity (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { results: (list), min-votes: u10000 })
+  )
+)
+
+(define-read-only (check-collection-popularity 
+  (collection-id uint) 
+  (acc { results: (list 10 { collection-id: uint, votes-for: uint }), min-votes: uint })
+)
+  (let (
+    (results (get results acc))
+    (min-votes (get min-votes acc))
+    (collection-data (map-get? collections collection-id))
+  )
+    (if (and 
+         (is-some collection-data) 
+         (get is-public (unwrap-panic collection-data))
+         (> (get votes-for (unwrap-panic collection-data)) min-votes)
+       )
+      (match (as-max-len? (append results { collection-id: collection-id, votes-for: (get votes-for (unwrap-panic collection-data)) }) u10)
+        new-results { results: new-results, min-votes: min-votes }
+        acc
+      )
+      acc
+    )
+  )
+)
+
+(define-read-only (get-collection-stats (collection-id uint))
+  (let ((collection-data (map-get? collections collection-id)))
+    (if (is-some collection-data)
+      (some {
+        protocol-count: (get protocol-count (unwrap-panic collection-data)),
+        contributor-count: (get contributor-count (unwrap-panic collection-data)),
+        votes-for: (get votes-for (unwrap-panic collection-data)),
+        votes-against: (get votes-against (unwrap-panic collection-data)),
+        net-votes: (- (get votes-for (unwrap-panic collection-data)) (get votes-against (unwrap-panic collection-data))),
+        created-at: (get created-at (unwrap-panic collection-data)),
+        is-public: (get is-public (unwrap-panic collection-data))
+      })
+      none
+    )
+  )
+)
+
+(define-read-only (is-collection-contributor (collection-id uint) (user principal))
+  (let (
+    (collection-data (map-get? collections collection-id))
+    (contributors (default-to (list) (map-get? collection-contributors collection-id)))
+  )
+    (if (is-some collection-data)
+      (or 
+        (is-eq user (get creator (unwrap-panic collection-data)))
+        (is-some (index-of contributors user))
+      )
+      false
+    )
+  )
+)
+
+(define-read-only (get-collections-by-category (category (string-ascii 32)))
+  (let ((counter (var-get collection-counter)))
+    (fold check-collection-category (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { category: category, results: (list) })
+  )
+)
+
+(define-read-only (check-collection-category 
+  (collection-id uint) 
+  (acc { category: (string-ascii 32), results: (list 10 uint) })
+)
+  (let (
+    (category (get category acc))
+    (results (get results acc))
+    (collection-data (map-get? collections collection-id))
+    (protocols-in-collection (default-to (list) (map-get? collection-protocols collection-id)))
+  )
+    (if (and 
+         (is-some collection-data)
+         (get is-public (unwrap-panic collection-data))
+         (> (len protocols-in-collection) u0)
+       )
+      (let ((first-protocol-id (unwrap-panic (element-at protocols-in-collection u0))))
+        (let ((protocol-info (map-get? protocols first-protocol-id)))
+          (if (and 
+               (is-some protocol-info)
+               (is-eq (get category (unwrap-panic protocol-info)) category)
+             )
+            (match (as-max-len? (append results collection-id) u10)
+              new-results { category: category, results: new-results }
+              acc
+            )
+            acc
+          )
+        )
+      )
+      acc
+    )
+  )
+)
 
 
